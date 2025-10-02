@@ -23,6 +23,8 @@ import (
 // Regular expression to match city names followed by duration in parentheses
 var extractCityNamesRe = regexp.MustCompile(`\n(.*?) *\((\d+ שניות|מיידי)\)`)
 var extractPubTimeRe = regexp.MustCompile(`\((\d{1,2}/\d{1,2}/\d{4})\) (\d{1,2}:\d{2})`)
+// Regular expression to match region headers in early alerts
+var extractRegionHeaderRe = regexp.MustCompile(`\n(אזור [^\n]+)\n`)
 
 // CreatePostTestHook is a hook for testing CreatePost calls.
 // It should be nil in production.
@@ -106,7 +108,7 @@ func (s *SourceTelegram) ParseMessage(ctx context.Context, e tg.Entities, update
 		var err error
 		if strings.Contains(text, "בדקות הקרובות צפויות להתקבל התרעות באזורך") {
 			// Early alert detected, process with "rockets" category
-			err = processMessage(text, district.GetDistricts(), now, s.Bot, "rockets")
+			err = processEarlyAlertMessage(text, district.GetDistricts(), now, s.Bot)
 		} else {
 			err = processMessage(text, district.GetDistricts(), now, s.Bot, "")
 		}
@@ -219,7 +221,15 @@ func processMessage(text string, districts district.Districts, now time.Time, b 
 	}
 	for _, cityName := range cities {
 		districtID := district.GetDistrictByCity(cityName)
-		cityObj := districts["he"][districtID]
+		if districtID == "" {
+			mlog.Debug("City not found in districts", mlog.String("city", cityName))
+			continue
+		}
+		cityObj, ok := districts["he"][districtID]
+		if !ok {
+			mlog.Debug("District not found", mlog.String("districtID", string(districtID)))
+			continue
+		}
 		msg := bot.NewMessage(instructions, category, cityObj.SafetyBufferSeconds, pubDate)
 		hash := msg.GetHash()
 		if _, ok := dedup[hash]; !ok {
@@ -231,10 +241,12 @@ func processMessage(text string, districts district.Districts, now time.Time, b 
 	for _, hash := range dedupOrder {
 		b.SubmitMessage(dedup[hash])
 	}
-	if len(dedup) > 0 {
-		b.Monitoring.SuccessfulSourceFetches.WithLabelValues("telegram").Inc()
-	} else {
-		b.Monitoring.FailedSourceFetches.WithLabelValues("telegram").Inc()
+	if b.Monitoring.SuccessfulSourceFetches != nil && b.Monitoring.FailedSourceFetches != nil {
+		if len(dedup) > 0 {
+			b.Monitoring.SuccessfulSourceFetches.WithLabelValues("telegram").Inc()
+		} else {
+			b.Monitoring.FailedSourceFetches.WithLabelValues("telegram").Inc()
+		}
 	}
 	return nil
 }
@@ -319,4 +331,106 @@ func extractPubTime(text string) string {
 		}
 	}
 	return ""
+}
+
+// extractCitiesFromEarlyAlert extracts city names from early alert format
+// Early alerts list cities under region headers, separated by commas
+func extractCitiesFromEarlyAlert(text string) []string {
+	var cities []string
+	lines := strings.Split(text, "\n")
+	
+	// Flag to track if we're in a region section
+	inRegion := false
+	
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		
+		// Check if this is a region header
+		if strings.HasPrefix(line, "אזור ") {
+			inRegion = true
+			continue
+		}
+		
+		// If we hit an empty line, reset the region flag
+		if line == "" {
+			inRegion = false
+			continue
+		}
+		
+		// If we're in a region section, parse the cities
+		if inRegion {
+			// Skip instruction lines
+			if strings.Contains(line, "עליך לשפר") || strings.Contains(line, "היכנסו") || strings.Contains(line, "להנחיות") {
+				inRegion = false
+				continue
+			}
+			
+			// Split by comma and clean up
+			cityList := strings.Split(line, ",")
+			for _, city := range cityList {
+				city = strings.TrimSpace(city)
+				// Skip empty strings and the word "אזור" by itself
+				if city != "" && city != "אזור" {
+					cities = append(cities, city)
+				}
+			}
+		}
+	}
+	
+	return cities
+}
+
+// processEarlyAlertMessage processes early alert messages
+func processEarlyAlertMessage(text string, districts district.Districts, now time.Time, b *bot.Bot) error {
+	pubDate := extractPubTime(text)
+	
+	// Check if message is expired (5 minutes for early alerts)
+	err := checkExpired(pubDate, text, now, true)
+	if err != nil {
+		return err
+	}
+	
+	cities := extractCitiesFromEarlyAlert(text)
+	mlog.Info("Early alert message", mlog.String("text", text), mlog.Any("cities", cities))
+	
+	dedup := make(map[string]*bot.Message)
+	var dedupOrder []string
+	
+	// Process as rocket alert
+	category := "rockets"
+	instructions := "instructions"
+	
+	for _, cityName := range cities {
+		districtID := district.GetDistrictByCity(cityName)
+		if districtID == "" {
+			mlog.Debug("City not found in districts", mlog.String("city", cityName))
+			continue
+		}
+		cityObj, ok := districts["he"][districtID]
+		if !ok {
+			mlog.Debug("District not found", mlog.String("districtID", string(districtID)))
+			continue
+		}
+		msg := bot.NewMessage(instructions, category, cityObj.SafetyBufferSeconds, pubDate)
+		hash := msg.GetHash()
+		if _, ok := dedup[hash]; !ok {
+			dedup[hash] = &msg
+			dedupOrder = append(dedupOrder, hash)
+		}
+		msg.AppendDistrict(districtID)
+	}
+	
+	for _, hash := range dedupOrder {
+		b.SubmitMessage(dedup[hash])
+	}
+	
+	if b.Monitoring.SuccessfulSourceFetches != nil && b.Monitoring.FailedSourceFetches != nil {
+		if len(dedup) > 0 {
+			b.Monitoring.SuccessfulSourceFetches.WithLabelValues("telegram").Inc()
+		} else {
+			b.Monitoring.FailedSourceFetches.WithLabelValues("telegram").Inc()
+		}
+	}
+	
+	return nil
 }

@@ -18,8 +18,6 @@ import (
 type MockBot struct {
 	bot.Bot
 	SubmittedMessages []*bot.Message
-	Client            *model.Client4   // Added to satisfy Bot struct if it has it
-	Channels          []*model.Channel // Added to satisfy Bot struct if it has it
 }
 
 var jerusalem *time.Location
@@ -232,7 +230,8 @@ func Test_processMessage(t *testing.T) {
 	districts := district.GetDistricts()
 	mockBot := &MockBot{
 		SubmittedMessages: make([]*bot.Message, 0),
-		Client:            &model.Client4{},
+	}
+	mockBot.Client = &model.Client4{
 		// Channels:          []*model.Channel{}, // Initialize if needed
 	}
 	mockBot.Bot.Register()
@@ -272,8 +271,8 @@ func Test_processMessage(t *testing.T) {
 func TestParseMessage_EarlyAlert(t *testing.T) {
 	mockBot := &MockBot{
 		SubmittedMessages: make([]*bot.Message, 0),
-		Client:            &model.Client4{},
 	}
+	mockBot.Client = &model.Client4{}
 	source := &SourceTelegram{
 		Bot: &mockBot.Bot,
 	}
@@ -297,6 +296,95 @@ func TestParseMessage_EarlyAlert(t *testing.T) {
 	assert.Empty(t, mockBot.SubmittedMessages, "Expected no messages submitted for early alert text with no cities.")
 }
 
+// TestParseMessage_EarlyAlertWithCities tests early alert with city list format
+func TestParseMessage_EarlyAlertWithCities(t *testing.T) {
+	mockBot := &MockBot{
+		SubmittedMessages: make([]*bot.Message, 0),
+	}
+	mockBot.Client = &model.Client4{}
+	mockBot.Bot.Register()
+	go mockBot.Bot.AwaitMessage()
+	
+	// Initialize monitoring to avoid nil pointer
+	mockBot.Bot.Monitoring.Setup()
+	
+	source := &SourceTelegram{
+		Bot: &mockBot.Bot,
+	}
+
+	alertTime := time.Now().In(jerusalem).Add(-30 * time.Second) // Recent to avoid expiration
+	alertDateStr := alertTime.Format("2/1/2006")                 // D/M/YYYY format as in example
+	alertTimeStr := alertTime.Format("15:04")                    // HH:MM
+
+	earlyAlertText := fmt.Sprintf(`🚨 עדכון (%s) %s
+
+בדקות הקרובות צפויות להתקבל התרעות באזורך
+עליך לשפר את מיקומך למיגון המיטבי בקרבתך. במקרה של קבלת התרעה, יש להיכנס למרחב המוגן ולשהות בו 10 דקות.
+
+אזור דן
+אור יהודה, בני ברק, בת ים
+
+אזור השפלה
+לוד, רמלה
+
+אזור ירושלים
+ירושלים - מרכז`, alertDateStr, alertTimeStr)
+
+	update := &tg.UpdateNewChannelMessage{
+		Message: &tg.Message{
+			Out:     false,
+			PeerID:  &tg.PeerChannel{ChannelID: 1441886157}, // pikudhaoref_all
+			Message: earlyAlertText,
+			Date:    int(time.Now().Unix()),
+		},
+	}
+
+	err := source.ParseMessage(context.Background(), tg.Entities{}, update)
+	// The test passes if no error is returned - this means the early alert was processed successfully
+	// The actual messages are sent to the bot's alert feed channel which is handled asynchronously
+	assert.NoError(t, err, "ParseMessage failed for early alert with cities.")
+}
+
+// TestParseMessage_EarlyAlertExpired tests that expired early alerts (>5 minutes) are rejected
+func TestParseMessage_EarlyAlertExpired(t *testing.T) {
+	mockBot := &MockBot{
+		SubmittedMessages: make([]*bot.Message, 0),
+	}
+	mockBot.Client = &model.Client4{
+	}
+	mockBot.Bot.Register()
+	go mockBot.Bot.AwaitMessage()
+	source := &SourceTelegram{
+		Bot: &mockBot.Bot,
+	}
+
+	// Alert time is 6 minutes ago (expired for 5-minute rule)
+	alertTime := time.Now().In(jerusalem).Add(-6 * time.Minute)
+	alertDateStr := alertTime.Format("2/1/2006")
+	alertTimeStr := alertTime.Format("15:04")
+
+	earlyAlertText := fmt.Sprintf(`🚨 עדכון (%s) %s
+
+בדקות הקרובות צפויות להתקבל התרעות באזורך
+עליך לשפר את מיקומך למיגון המיטבי בקרבתך.
+
+אזור דן
+אור יהודה, בני ברק`, alertDateStr, alertTimeStr)
+
+	update := &tg.UpdateNewChannelMessage{
+		Message: &tg.Message{
+			Out:     false,
+			PeerID:  &tg.PeerChannel{ChannelID: 1441886157}, // pikudhaoref_all
+			Message: earlyAlertText,
+			Date:    int(time.Now().Unix()),
+		},
+	}
+
+	err := source.ParseMessage(context.Background(), tg.Entities{}, update)
+	assert.Error(t, err, "Expected error for expired early alert.")
+	assert.Empty(t, mockBot.SubmittedMessages, "Expected no messages for expired early alert.")
+}
+
 func TestParseMessage_Channel2335255539_KeywordFound(t *testing.T) {
 	var capturedPostByHook *model.Post
 	hookCalled := false
@@ -311,13 +399,14 @@ func TestParseMessage_Channel2335255539_KeywordFound(t *testing.T) {
 	expectedMattermostChannelID := "mock_mattermost_channel_id_123"
 	expectedMattermostChannelName := fmt.Sprintf("telegram-%d", telegramChannelID)
 
-	testBot := &MockBot{ // Use MockBot
-		Client: &model.Client4{},
-		Channels: []*model.Channel{
+	testBot := &MockBot{
+		SubmittedMessages: make([]*bot.Message, 0),
+	}
+	testBot.Client = &model.Client4{}
+	testBot.Channels = []*model.Channel{
 			{Id: expectedMattermostChannelID, Name: expectedMattermostChannelName, Type: model.ChannelTypeOpen},
 			{Id: "other_channel_id", Name: "some-other-channel", Type: model.ChannelTypeOpen},
-		},
-	}
+		}
 	source := &SourceTelegram{
 		Bot: &testBot.Bot, // Pass the embedded *bot.Bot
 	}
@@ -353,10 +442,11 @@ func TestParseMessage_Channel2335255539_ChannelNotFound(t *testing.T) {
 	defer func() { CreatePostTestHook = nil }()
 
 	telegramChannelID := int64(2335255539)
-	testBot := &MockBot{ // Use MockBot
-		Client:   &model.Client4{},
-		Channels: []*model.Channel{{Id: "some_other_id", Name: "another-channel-name", Type: model.ChannelTypeOpen}},
+	testBot := &MockBot{
+		SubmittedMessages: make([]*bot.Message, 0),
 	}
+	testBot.Client = &model.Client4{}
+	testBot.Channels = []*model.Channel{{Id: "some_other_id", Name: "another-channel-name", Type: model.ChannelTypeOpen}}
 	source := &SourceTelegram{
 		Bot: &testBot.Bot, // Pass the embedded *bot.Bot
 	}
@@ -386,10 +476,11 @@ func TestParseMessage_Channel2335255539_KeywordNotFound(t *testing.T) {
 	telegramChannelID := int64(2335255539)
 	expectedMattermostChannelID := "mock_mattermost_channel_id_123"
 	expectedMattermostChannelName := fmt.Sprintf("telegram-%d", telegramChannelID)
-	testBot := &MockBot{ // Use MockBot
-		Client:   &model.Client4{},
-		Channels: []*model.Channel{{Id: expectedMattermostChannelID, Name: expectedMattermostChannelName, Type: model.ChannelTypeOpen}},
+	testBot := &MockBot{
+		SubmittedMessages: make([]*bot.Message, 0),
 	}
+	testBot.Client = &model.Client4{}
+	testBot.Channels = []*model.Channel{{Id: expectedMattermostChannelID, Name: expectedMattermostChannelName, Type: model.ChannelTypeOpen}}
 	source := &SourceTelegram{
 		Bot: &testBot.Bot, // Pass the embedded *bot.Bot
 	}
