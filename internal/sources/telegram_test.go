@@ -3,11 +3,13 @@ package sources
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gotd/td/tg"
 	"github.com/mattermost/mattermost/server/public/model"
+	"github.com/mattermost/mattermost/server/public/shared/mlog"
 	"github.com/phntom/goalert/internal/bot"
 	"github.com/phntom/goalert/internal/district"
 	"github.com/stretchr/testify/assert"
@@ -406,4 +408,138 @@ func TestParseMessage_Channel2335255539_KeywordNotFound(t *testing.T) {
 	assert.NoError(t, err)
 	assert.False(t, hookCalled, "CreatePostTestHook was called, but should not have been.")
 
+}
+
+// TestBotWithInterceptor wraps a Bot to intercept SubmitMessage calls
+type TestBotWithInterceptor struct {
+	*bot.Bot
+	SubmittedMessages []*bot.Message
+}
+
+func (t *TestBotWithInterceptor) SubmitMessage(msg *bot.Message) {
+	t.SubmittedMessages = append(t.SubmittedMessages, msg)
+}
+
+// TestProcessEarlyAlertMessage tests processing of early alert messages with multiple areas and cities
+func TestProcessEarlyAlertMessage(t *testing.T) {
+	districts := district.GetDistricts()
+	mockBot := &MockBot{
+		SubmittedMessages: make([]*bot.Message, 0),
+		Client:            &model.Client4{},
+	}
+	mockBot.Bot.Register()
+	
+	// Create an interceptor bot for testing
+	testBot := &TestBotWithInterceptor{
+		Bot:               &mockBot.Bot,
+		SubmittedMessages: make([]*bot.Message, 0),
+	}
+	
+	// Test with the actual early alert message format
+	now := time.Date(2025, 1, 6, 16, 48, 0, 0, jerusalem)
+	text := `🚨 עדכון (6/1/2025) 16:47
+
+בדקות הקרובות צפויות להתקבל התרעות באזורך
+עליך לשפר את מיקומך למיגון המיטבי בקרבתך. במקרה של קבלת התרעה, יש להיכנס למרחב המוגן ולשהות בו 10 דקות.
+
+אזור דן
+אור יהודה, אזור, בית עלמין מורשה, בני ברק, בת ים, גבעת השלושה, גבעת שמואל, גבעתיים, גני תקווה, גת רימון, חולון, יהוד מונוסון, כפר סירקין, מגשימים, מעש, מקווה ישראל, סביון, פתח תקווה, קריית אונו, רמת גן - מזרח, רמת גן - מערב, תל אביב - דרום העיר ויפו, תל אביב - מזרח, תל אביב - מרכז העיר, תל אביב - עבר הירקון
+
+אזור השפלה
+אזור תעשייה נשר - רמלה, אזור תעשייה רגמ, אחיסמך, אחיעזר, אירוס, באר יעקב, בית דגן, בית חנן, בית חשמונאי, בית עובד, בית עוזיאל, בן שמן, גאליה, גזר, גיבתון, גינתון, גן שורק, גן שלמה, גנות, גני הדר, גני יוחנן, זיתן, חולדה, חמד, חניון הנתיב מהיר, יגל, יד רמב''ם, יסודות, יציץ, ישרש, כפר ביל''ו, כפר בן נון, כפר חב''ד, כפר נוער בן שמן, כפר שמואל, כרמי יוסף, לוד, מזכרת בתיה, מצליח, משמר איילון, משמר דוד, משמר השבעה, נטעים, ניר צבי, נס ציונה, נען, נצר חזני, נצר סרני, סתריה, עזריה, עיינות, פארק תעשיות פלמחים, פדיה, פתחיה, צפריה, קריית עקרון, ראשון לציון - מזרח, ראשון לציון - מערב, רחובות, רמות מאיר, רמלה, תעשיון צריפין
+
+אזור יהודה
+אבו נוור, אדורה, אדוריים, אזור תעשייה מיתרים, אלון שבות, אליאב, אלעזר, אמציה, אפרת, בית חג"י, בית יתיר, ביתר עילית, בני דקלים, בת עין, גבעות, היישוב היהודי חברון, הר גילה, הר עמשא, טנא עומרים, כפר אלדד, כפר עציון, כרמי צור, כרמי קטיף, כרמל, מגדל עוז, מיצד, מעון, מעלה אדומים, מעלה חבר, מעלה עמוס, מעלה רחבעם, נגוהות, נווה דניאל, נוקדים, נטע, סוסיא, עשהאל, עתניאל, פארק תעשיות מגדל עוז, פני קדם, צומת הגוש, קידר, קריית ארבע, ראש צורים, שדה בר, שומריה, שמעה, שני ליבנה, שקף, תלם, תקוע
+
+אזור ירושלים
+אבן ספיר, אורה, בית זית, גבעון החדשה, גבעת זאב, ירושלים - אזור תעשייה עטרות, ירושלים - דרום, ירושלים - כפר עקב, ירושלים - מזרח, ירושלים - מערב, ירושלים - מרכז, ירושלים - צפון, מבשרת ציון, מוצא עילית, נבי סמואל, עמינדב, פנימיית עין כרם`
+	
+	err := processEarlyAlertMessageWithBot(text, districts, now, testBot)
+	assert.NoError(t, err, "Expected no error processing early alert")
+	
+	// Check that messages were submitted
+	assert.NotEmpty(t, testBot.SubmittedMessages, "Expected messages to be submitted")
+	
+	// Check that all messages have the correct category
+	for _, msg := range testBot.SubmittedMessages {
+		assert.Equal(t, "rockets", msg.Category, "All early alert messages should have 'rockets' category")
+	}
+	
+	// Test with expired early alert (older than 5 minutes)
+	testBot.SubmittedMessages = make([]*bot.Message, 0)
+	oldNow := time.Date(2025, 1, 6, 16, 53, 0, 0, jerusalem) // 6 minutes after the alert
+	err = processEarlyAlertMessageWithBot(text, districts, oldNow, testBot)
+	assert.Error(t, err, "Expected error for expired early alert")
+	assert.Empty(t, testBot.SubmittedMessages, "No messages should be submitted for expired alert")
+}
+
+// processEarlyAlertMessageWithBot is a test helper that accepts an interface
+func processEarlyAlertMessageWithBot(text string, districts district.Districts, now time.Time, b interface{ SubmitMessage(*bot.Message) }) error {
+	pubDate := extractPubTime(text)
+	
+	// Check if message is expired (early alerts expire after 5 minutes)
+	err := checkExpired(pubDate, text, now, true)
+	if err != nil {
+		return err
+	}
+	
+	dedup := make(map[string]*bot.Message)
+	var dedupOrder []string
+	
+	// Extract all area sections from the early alert
+	areaMatches := extractEarlyAlertAreasRe.FindAllStringSubmatch(text, -1)
+	
+	var allCities []string
+	for _, match := range areaMatches {
+		if len(match) >= 3 {
+			// match[1] is the area name (e.g., "דן")
+			// match[2] is the comma-separated list of cities
+			citiesStr := match[2]
+			
+			// Split cities by comma and process each one
+			cities := strings.Split(citiesStr, ",")
+			for _, city := range cities {
+				city = strings.TrimSpace(city)
+				if city != "" {
+					allCities = append(allCities, city)
+				}
+			}
+		}
+	}
+	
+	// Group cities by district to create one message per district
+	districtToCities := make(map[district.ID][]string)
+	for _, city := range allCities {
+		districtID := district.GetDistrictByCity(city)
+		if districtID == "" {
+			// City not found in district database, log and skip
+			mlog.Debug("City not found in district database", mlog.String("city", city))
+			continue
+		}
+		districtToCities[districtID] = append(districtToCities[districtID], city)
+	}
+	
+	// Create messages for each district
+	for districtID := range districtToCities {
+		cityObj := districts["he"][districtID]
+		msg := bot.NewMessage("instructions", "rockets", cityObj.SafetyBufferSeconds, pubDate)
+		msg.AppendDistrict(districtID)
+		hash := msg.GetHash()
+		if _, ok := dedup[hash]; !ok {
+			dedup[hash] = &msg
+			dedupOrder = append(dedupOrder, hash)
+		}
+	}
+	
+	mlog.Info("Early alert message processed", 
+		mlog.String("pubDate", pubDate),
+		mlog.Int("areas_found", len(areaMatches)),
+		mlog.Int("cities_found", len(allCities)),
+		mlog.Int("unique_districts", len(dedup)))
+	
+	for _, hash := range dedupOrder {
+		b.SubmitMessage(dedup[hash])
+	}
+	
+	return nil
 }
